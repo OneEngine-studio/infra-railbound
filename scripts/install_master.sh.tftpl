@@ -122,13 +122,13 @@ chmod 600 /home/ubuntu/.kube/config
 echo 'export KUBECONFIG=/etc/rancher/k3s/k3s.yaml' >> /etc/environment
 echo 'export KUBECONFIG=/home/ubuntu/.kube/config' >> /home/ubuntu/.bashrc
 
-# 7. Install Argo CD
+# 7. Install Argo CD (using server-side apply to avoid CRD annotation size limit)
 echo "📦 Installing Argo CD..."
 /usr/local/bin/kubectl create namespace argocd || true
-/usr/local/bin/kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+/usr/local/bin/kubectl apply --server-side --force-conflicts -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
 
-# Patch Argo CD server service to NodePort 30443 for direct browser access
-/usr/local/bin/kubectl patch svc argocd-server -n argocd -p '{"spec": {"type": "NodePort", "ports": [{"port": 443, "targetPort": 8080, "nodePort": 30443, "name": "https"}]}}' || true
+# Patch Argo CD server service to NodePort 30443 with targetPort 8080 for direct browser access
+/usr/local/bin/kubectl patch svc argocd-server -n argocd --type merge -p '{"spec":{"type":"NodePort","ports":[{"name":"https","port":443,"targetPort":8080,"nodePort":30443},{"name":"http","port":80,"targetPort":8080,"nodePort":30080}]}}' || true
 
 # Wait for Argo CD server deployment (non-blocking after timeout)
 /usr/local/bin/kubectl wait --for=condition=available --timeout=300s deployment/argocd-server -n argocd || true
