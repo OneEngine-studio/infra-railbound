@@ -10,6 +10,22 @@ resource "random_password" "k3s_token" {
   special = false
 }
 
+# SSH Key Pair for connecting to the cluster nodes
+resource "tls_private_key" "ssh" {
+  count     = var.ssh_public_key == "" ? 1 : 0
+  algorithm = "RSA"
+  rsa_bits  = 4096
+}
+
+resource "aws_key_pair" "cluster" {
+  key_name   = "${var.name}-key"
+  public_key = var.ssh_public_key != "" ? var.ssh_public_key : tls_private_key.ssh[0].public_key_openssh
+
+  tags = {
+    Name = "${var.name}-key"
+  }
+}
+
 locals {
   # fixed private address of the server, so the workers can be configured at plan time
   server_private_ip = cidrhost(var.subnet_cidr, 10)
@@ -32,6 +48,7 @@ resource "aws_instance" "server" {
   private_ip                  = local.server_private_ip
   vpc_security_group_ids      = [aws_security_group.nodes.id]
   iam_instance_profile        = aws_iam_instance_profile.node.name
+  key_name                    = aws_key_pair.cluster.key_name
   associate_public_ip_address = true
 
   user_data                   = templatefile("${path.module}/templates/server.sh.tftpl", local.template_vars)
@@ -67,6 +84,7 @@ resource "aws_instance" "worker" {
   subnet_id                   = aws_subnet.public.id
   vpc_security_group_ids      = [aws_security_group.nodes.id]
   iam_instance_profile        = aws_iam_instance_profile.node.name
+  key_name                    = aws_key_pair.cluster.key_name
   associate_public_ip_address = true
 
   user_data                   = templatefile("${path.module}/templates/agent.sh.tftpl", local.template_vars)

@@ -340,14 +340,76 @@ jobs:
       - name: Terraform Apply
         if: env.ACTION == 'apply'
         working-directory: terraform
+        run: terraform apply -input=false tfplan
+
+      - name: Generate Cluster Access Artifacts
+        if: env.ACTION == 'apply'
+        working-directory: terraform
         run: |
-          terraform apply -input=false tfplan
+          mkdir -p ../artifacts
+          terraform output -raw master_public_key > ../artifacts/id_rsa.pub 2>/dev/null || true
+          terraform output -raw ssh_private_key_pem > ../artifacts/id_rsa 2>/dev/null || true
+          chmod 600 ../artifacts/id_rsa 2>/dev/null || true
+
+          MASTER_IP=$(terraform output -raw master_public_ip 2>/dev/null || echo "N/A")
+          SSH_MASTER=$(terraform output -raw ssh_command_master 2>/dev/null || echo "N/A")
+          ARGOCD_URL=$(terraform output -raw argocd_web_url 2>/dev/null || echo "N/A")
+          ARGOCD_PW_CMD=$(terraform output -raw argocd_admin_password_command 2>/dev/null || echo "N/A")
+          ARGOCD_PF_CMD=$(terraform output -raw argocd_port_forward_command 2>/dev/null || echo "N/A")
+
           {
-            echo "### Terraform Outputs"
-            echo '```'
-            terraform output
-            echo '```'
+            echo "======================================================================"
+            echo "              RAILBOUND K3S CLUSTER & ARGO CD ACCESS"
+            echo "======================================================================"
+            echo ""
+            echo "[MASTER NODE]"
+            echo "  Public IP:    $MASTER_IP"
+            echo "  SSH Command:  $SSH_MASTER"
+            echo ""
+            echo "[WORKER NODES]"
+            terraform output -json worker_public_ips 2>/dev/null | jq -r '.[] | "  Public IP:   \(.)\n  SSH Command: ssh -i id_rsa ubuntu@\(.)\n"' || true
+            echo "[ARGO CD ACCESS]"
+            echo "  Web UI URL:          $ARGOCD_URL"
+            echo "  Port-Forward:        $ARGOCD_PF_CMD"
+            echo "  Get Admin Password:  $ARGOCD_PW_CMD"
+            echo ""
+            echo "[MASTER NODE SSH PUBLIC KEY]"
+            cat ../artifacts/id_rsa.pub 2>/dev/null || echo "No public key found"
+            echo ""
+          } > ../artifacts/cluster_access.txt
+
+          {
+            echo "### 🚀 Railbound Cluster Access & Argo CD"
+            echo ""
+            echo "#### Master Node"
+            echo "- **Public IP**: \`$MASTER_IP\`"
+            echo "- **SSH Command**: \`\`\`bash"
+            echo "$SSH_MASTER"
+            echo "\`\`\`"
+            echo ""
+            echo "#### Master Node Public Key"
+            echo "\`\`\`"
+            cat ../artifacts/id_rsa.pub 2>/dev/null || true
+            echo "\`\`\`"
+            echo ""
+            echo "#### Worker Nodes"
+            terraform output -json worker_public_ips 2>/dev/null | jq -r '.[] | "- **Worker IP**: `\(.)` — `ssh -i id_rsa ubuntu@\(.)`"' || true
+            echo ""
+            echo "#### Argo CD Access"
+            echo "- **Direct Web UI**: [$ARGOCD_URL]($ARGOCD_URL)"
+            echo "- **Port-Forward Command**: \`$ARGOCD_PF_CMD\`"
+            echo "- **Retrieve Admin Password**: \`$ARGOCD_PW_CMD\`"
+            echo ""
+            echo "> 📦 **Artifacts**: Download the private key (\`id_rsa\`), public key (\`id_rsa.pub\`), and access details from the **Artifacts** section of this workflow run."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Cluster Access Artifacts
+        if: env.ACTION == 'apply'
+        uses: actions/upload-artifact@v4
+        with:
+          name: railbound-cluster-access
+          path: artifacts/
+          retention-days: 7
 
       # ---- DESTROY FLOW ----------------------------------------------------------------------------------------------
       - name: Terraform Destroy
