@@ -1,0 +1,8 @@
+aws_region          = "ap-south-1"
+environment         = "dev"
+project_name        = "railbound"
+master_instance_type = "c7i-flex.large"
+worker_instance_type = "c7i-flex.large"
+worker_count        = 2
+enable_alb          = false
+allowed_ssh_cidr    = "0.0.0.0/0"

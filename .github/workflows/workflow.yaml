@@ -1,0 +1,218 @@
+name: "Terraform AWS K3s Infrastructure Pipeline"
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Terraform Action to execute"
+        required: true
+        type: choice
+        default: "apply"
+        options:
+          - "plan"
+          - "apply"
+          - "destroy"
+          - "reconcile"
+          - "stop"
+          - "start"
+
+jobs:
+  # ============================================================================
+  # Stage 1: Terraform Format & Syntax Validation (Runs Without AWS Credentials)
+  # ============================================================================
+  validate:
+    name: "Terraform Format & Validate"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Infrastructure Code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.8.0"
+
+      - name: Verify Code Formatting
+        run: terraform fmt -check
+
+      - name: Initialize Terraform (Syntax Check Mode)
+        run: terraform init -backend=false
+
+      - name: Validate Syntax & Configuration
+        run: terraform validate
+
+  # ============================================================================
+  # Stage 2: Plan, Provision, Reconcile or Destroy AWS Infrastructure
+  # ============================================================================
+  deploy:
+    name: "Terraform Execution"
+    needs: validate
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout Infrastructure Code
+        uses: actions/checkout@v4
+
+      - name: Check AWS Credentials
+        id: check_creds
+        run: |
+          if [ "${{ secrets.AWS_ACCESS_KEY_ID }}" = "" ] || [ "${{ secrets.AWS_SECRET_ACCESS_KEY }}" = "" ]; then
+            echo "has_creds=false" >> $GITHUB_OUTPUT
+            echo "⚠️ AWS_ACCESS_KEY_ID or AWS_SECRET_ACCESS_KEY is not configured in repository secrets."
+            echo "### ℹ️ AWS Credentials Required" >> $GITHUB_STEP_SUMMARY
+            echo "Terraform syntax and formatting passed successfully! ✅" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "To provision the 3-node K3s cluster on AWS automatically:" >> $GITHUB_STEP_SUMMARY
+            echo "1. Go to **Settings -> Secrets and variables -> Actions**" >> $GITHUB_STEP_SUMMARY
+            echo "2. Add \`AWS_ACCESS_KEY_ID\` and \`AWS_SECRET_ACCESS_KEY\`" >> $GITHUB_STEP_SUMMARY
+            echo "3. Re-run this workflow or trigger it from the **Actions** tab." >> $GITHUB_STEP_SUMMARY
+          else
+            echo "has_creds=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Setup Terraform
+        if: steps.check_creds.outputs.has_creds == 'true'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.8.0"
+
+      - name: Configure AWS Credentials
+        if: steps.check_creds.outputs.has_creds == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION || 'ap-south-1' }}
+
+      - name: Ensure S3 State Backend Exists
+        if: steps.check_creds.outputs.has_creds == 'true'
+        run: |
+          REGION="${{ secrets.AWS_REGION || 'ap-south-1' }}"
+          BUCKET="railbound-tfstate-668602395554-ap-south-1"
+          echo "Ensuring S3 backend bucket exists: $BUCKET in $REGION"
+          if ! aws s3api head-bucket --bucket "$BUCKET" --region "$REGION" 2>/dev/null; then
+            echo "Creating bucket $BUCKET in $REGION..."
+            if [ "$REGION" = "us-east-1" ]; then
+              aws s3api create-bucket --bucket "$BUCKET" --region "$REGION"
+            else
+              aws s3api create-bucket --bucket "$BUCKET" --region "$REGION" \
+                --create-bucket-configuration LocationConstraint="$REGION"
+            fi
+            aws s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Enabled
+            aws s3api put-bucket-encryption --bucket "$BUCKET" --server-side-encryption-configuration '{"Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]}'
+            aws s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+            echo "✅ S3 backend bucket created and secured successfully."
+          else
+            echo "✅ S3 backend bucket $BUCKET already exists."
+          fi
+
+      - name: Reconcile Orphaned AWS Resources
+        if: steps.check_creds.outputs.has_creds == 'true'
+        run: |
+          ACTION="${{ github.event.inputs.action }}"
+          chmod +x scripts/reconcile_aws.sh || true
+
+          if [ "$ACTION" = "reconcile" ]; then
+            echo "🧹 Manual reconciliation requested. Purging untracked Railbound resources..."
+            ./scripts/reconcile_aws.sh
+            echo "reconciled_only=true" >> $GITHUB_ENV
+          fi
+
+      - name: Initialize Terraform Working Directory
+        if: steps.check_creds.outputs.has_creds == 'true' && env.reconciled_only != 'true'
+        run: terraform init
+
+      - name: Execute Terraform Action
+        if: steps.check_creds.outputs.has_creds == 'true' && env.reconciled_only != 'true'
+        run: |
+          ACTION="${{ github.event.inputs.action }}"
+          if [ -z "$ACTION" ]; then
+            ACTION="apply"
+          fi
+          echo "🚀 Executing Terraform action: $ACTION..."
+
+          REGION="${{ secrets.AWS_REGION || 'ap-south-1' }}"
+
+          if [ "$ACTION" = "plan" ]; then
+            terraform plan -no-color
+          elif [ "$ACTION" = "destroy" ]; then
+            terraform destroy -auto-approve
+          elif [ "$ACTION" = "stop" ]; then
+            ids=$(aws ec2 describe-instances --region "$REGION" \
+              --filters "Name=tag:Project,Values=Railbound" "Name=instance-state-name,Values=running,pending" \
+              --query 'Reservations[].Instances[].InstanceId' --output text)
+            if [ -n "$ids" ]; then
+              aws ec2 stop-instances --region "$REGION" --instance-ids $ids
+              aws ec2 wait instance-stopped --region "$REGION" --instance-ids $ids
+              echo "Stopped instances: $ids"
+            else
+              echo "No running instances found."
+            fi
+          elif [ "$ACTION" = "start" ]; then
+            ids=$(aws ec2 describe-instances --region "$REGION" \
+              --filters "Name=tag:Project,Values=Railbound" "Name=instance-state-name,Values=stopped" \
+              --query 'Reservations[].Instances[].InstanceId' --output text)
+            if [ -n "$ids" ]; then
+              aws ec2 start-instances --region "$REGION" --instance-ids $ids
+              aws ec2 wait instance-status-ok --region "$REGION" --instance-ids $ids
+              echo "Started instances: $ids"
+            else
+              echo "No stopped instances found."
+            fi
+          else
+            terraform plan -no-color -out=tfplan
+            terraform apply -auto-approve tfplan
+          fi
+
+      - name: Upload SSH Private Key Artifact
+        if: steps.check_creds.outputs.has_creds == 'true' && (github.event_name == 'push' || github.event.inputs.action == 'apply') && env.reconciled_only != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: k3s-cluster-ssh-key
+          path: |
+            k3s-cluster.pem
+            k3s-cluster.pub
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish Deployment Summary
+        if: steps.check_creds.outputs.has_creds == 'true'
+        run: |
+          ACTION="${{ github.event.inputs.action }}"
+          if [ "$ACTION" = "destroy" ]; then
+            echo "## 🗑️ AWS K3s Cluster Destroyed" >> $GITHUB_STEP_SUMMARY
+            echo "All infrastructure resources were successfully deleted." >> $GITHUB_STEP_SUMMARY
+          elif [ "$ACTION" = "reconcile" ]; then
+            echo "## 🧹 AWS Resources Reconciled" >> $GITHUB_STEP_SUMMARY
+            echo "Untracked and orphaned AWS resources were successfully purged." >> $GITHUB_STEP_SUMMARY
+          elif [ "$ACTION" = "stop" ]; then
+            echo "## ⏸️ AWS Instances Stopped" >> $GITHUB_STEP_SUMMARY
+            echo "All Railbound EC2 instances have been stopped to preserve credits." >> $GITHUB_STEP_SUMMARY
+          elif [ "$ACTION" = "start" ]; then
+            echo "## ▶️ AWS Instances Started" >> $GITHUB_STEP_SUMMARY
+            echo "All Railbound EC2 instances have been started." >> $GITHUB_STEP_SUMMARY
+          else
+            echo "## 🚀 Railbound K3s Cluster & Argo CD Deployment Summary" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### 🌐 Endpoints & Outputs" >> $GITHUB_STEP_SUMMARY
+            echo "- **Master Public IP:** \`$(terraform output -raw master_public_ip 2>/dev/null || echo 'Pending')\`" >> $GITHUB_STEP_SUMMARY
+            echo "- **SSH Master Command:** \`$(terraform output -raw ssh_master_command 2>/dev/null || echo 'Pending')\`" >> $GITHUB_STEP_SUMMARY
+            echo "- **Kubeconfig Retrieval:** \`$(terraform output -raw kubeconfig_command 2>/dev/null || echo 'Pending')\`" >> $GITHUB_STEP_SUMMARY
+            echo "- **Argo CD Web UI:** \`$(terraform output -raw argocd_web_url 2>/dev/null || echo 'Pending')\`" >> $GITHUB_STEP_SUMMARY
+            echo "- **Argo CD Password:** \`$(terraform output -raw argocd_admin_password_command 2>/dev/null || echo 'Pending')\`" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### 🔑 Accessing Your Cluster" >> $GITHUB_STEP_SUMMARY
+            echo "1. **Option 1: EC2 Instance Connect (Recommended & Fastest):**" >> $GITHUB_STEP_SUMMARY
+            echo "   - Open AWS Console -> EC2 -> Instances." >> $GITHUB_STEP_SUMMARY
+            echo "   - Select \`railbound-dev-master\`." >> $GITHUB_STEP_SUMMARY
+            echo "   - Click **Connect** -> **EC2 Instance Connect** -> **Connect** (instant in-browser terminal)." >> $GITHUB_STEP_SUMMARY
+            echo "2. **Option 2: Private SSH Key:**" >> $GITHUB_STEP_SUMMARY
+            echo "   - Download \`k3s-cluster-ssh-key\` from the **Artifacts** section at the top of this run." >> $GITHUB_STEP_SUMMARY
+            echo "   - Run: \`chmod 400 k3s-cluster.pem && $(terraform output -raw ssh_master_command 2>/dev/null)\`" >> $GITHUB_STEP_SUMMARY
+          fi

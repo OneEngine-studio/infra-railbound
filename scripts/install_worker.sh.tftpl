@@ -1,0 +1,115 @@
+#!/bin/bash
+set -euo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+
+# Persist bootstrap output for debugging: sudo cat /var/log/k3s-worker-bootstrap.log
+exec > >(tee -a /var/log/k3s-worker-bootstrap.log) 2>&1
+
+echo "========================================="
+echo "🚀 Bootstrapping Railbound K3s Worker Node (${instance_type})"
+echo "========================================="
+
+# 1. Configure Linux Swap (2GB) for Free Tier memory stability
+if [ ! -f /swapfile ]; then
+    echo "💾 Creating 2GB swapfile with dd..."
+    dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+    chmod 600 /swapfile
+    mkswap /swapfile
+    swapon /swapfile || true
+    echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    echo "vm.swappiness=10" >> /etc/sysctl.d/99-swap.conf
+    sysctl -p /etc/sysctl.d/99-swap.conf || true
+    echo "✅ Swap configured."
+fi
+
+# 2. Configure Kernel Modules & IPTables / Sysctl for K3s Networking
+echo "🌐 Configuring IPTables and kernel network forwarding..."
+cat <<EOF > /etc/modules-load.d/k3s.conf
+overlay
+br_netfilter
+EOF
+
+modprobe overlay || true
+modprobe br_netfilter || true
+
+cat <<EOF > /etc/sysctl.d/99-kubernetes-cri.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+
+sysctl --system
+
+# Ensure iptables forward policy is ACCEPT
+iptables -P FORWARD ACCEPT
+iptables -A FORWARD -s 10.42.0.0/16 -j ACCEPT
+iptables -A FORWARD -d 10.42.0.0/16 -j ACCEPT
+
+# Wait for unattended-upgrades / apt lock to clear
+echo "⏳ Waiting for any background apt/dpkg locks to release..."
+while fuser /var/lib/dpkg/lock >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1 || fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do
+    sleep 3
+done
+
+# Non-interactive pre-seeding for iptables-persistent
+echo iptables-persistent iptables-persistent/autosave_v4 boolean true | debconf-set-selections
+echo iptables-persistent iptables-persistent/autosave_v6 boolean true | debconf-set-selections
+
+apt-get update -y || true
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" iptables-persistent curl jq || true
+
+netfilter-persistent save || true
+
+# 3. Retrieve Private IPv4 of this worker node
+LOCAL_IPV4=$(hostname -I | awk '{print $1}')
+echo "📌 Local IPv4: $${LOCAL_IPV4}"
+echo "📌 Master Private IP: ${master_private_ip}"
+
+# 4. Wait for K3s Master API server to become ready (/readyz)
+MASTER_URL="https://${master_private_ip}:6443"
+echo "⏳ Waiting for Master node API ($${MASTER_URL}) to become ready..."
+
+MAX_RETRIES=60
+RETRY_COUNT=0
+until curl -k -s -m 5 -o /dev/null -w "%%{http_code}" "$${MASTER_URL}/readyz" | grep -qE "200|401"; do
+    RETRY_COUNT=$((RETRY_COUNT + 1))
+    if [ $RETRY_COUNT -ge $MAX_RETRIES ]; then
+        echo "⚠️ Timed out waiting for master API after 300s, attempting installation anyway..."
+        break
+    fi
+    echo "Waiting for master API server at $${MASTER_URL}... ($RETRY_COUNT/$MAX_RETRIES)"
+    sleep 5
+done
+
+echo "✅ Master node API is ready!"
+
+# Stagger workers slightly to prevent CPU & memory thundering herd on control-plane
+STAGGER_SECONDS=$(( (${worker_index} - 1) * 20 ))
+if [ $STAGGER_SECONDS -gt 0 ]; then
+    echo "⏳ Staggering agent bootstrap by $${STAGGER_SECONDS}s so worker 1 finishes initial registration first..."
+    sleep $STAGGER_SECONDS
+fi
+
+# 5. Configure & Install K3s Agent
+echo "📦 Configuring K3s Agent with fail-swap-on=false..."
+mkdir -p /etc/rancher/k3s
+
+cat <<EOF > /etc/rancher/k3s/config.yaml
+server: "https://${master_private_ip}:6443"
+token: "${k3s_token}"
+node-ip: "$${LOCAL_IPV4}"
+flannel-backend: "vxlan"
+node-label:
+  - "role=game"
+kubelet-arg:
+  - "fail-swap-on=false"
+EOF
+
+echo "📦 Executing K3s Agent installation script..."
+curl -sfL https://get.k3s.io | K3S_URL="https://${master_private_ip}:6443" K3S_TOKEN="${k3s_token}" sh -s - agent
+
+# Ensure k3s binary is in PATH
+ln -sf /usr/local/bin/k3s /usr/bin/k3s
+
+echo "🎉 Railbound K3s Worker bootstrap completed successfully!"

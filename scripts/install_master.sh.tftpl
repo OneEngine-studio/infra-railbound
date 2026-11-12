@@ -1,0 +1,136 @@
+#!/bin/bash
+set -euo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+
+# Persist bootstrap output for debugging: sudo cat /var/log/k3s-master-bootstrap.log
+exec > >(tee -a /var/log/k3s-master-bootstrap.log) 2>&1
+
+echo "========================================="
+echo "🚀 Bootstrapping Railbound K3s Master Node (${instance_type})"
+echo "========================================="
+
+# 1. Configure Linux Swap (2GB) for Free Tier memory stability
+if [ ! -f /swapfile ]; then
+    echo "💾 Creating 2GB swapfile with dd..."
+    dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+    chmod 600 /swapfile
+    mkswap /swapfile
+    swapon /swapfile || true
+    echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    echo "vm.swappiness=10" >> /etc/sysctl.d/99-swap.conf
+    sysctl -p /etc/sysctl.d/99-swap.conf || true
+    echo "✅ Swap configured."
+fi
+
+# 2. Configure Kernel Modules & IPTables / Sysctl for K3s Networking
+echo "🌐 Configuring IPTables and kernel network forwarding..."
+cat <<EOF > /etc/modules-load.d/k3s.conf
+overlay
+br_netfilter
+EOF
+
+modprobe overlay || true
+modprobe br_netfilter || true
+
+cat <<EOF > /etc/sysctl.d/99-kubernetes-cri.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+
+sysctl --system
+
+# Ensure iptables forward policy is ACCEPT
+iptables -P FORWARD ACCEPT
+iptables -A FORWARD -s 10.42.0.0/16 -j ACCEPT
+iptables -A FORWARD -d 10.42.0.0/16 -j ACCEPT
+
+# Wait for unattended-upgrades / apt lock to clear
+echo "⏳ Waiting for any background apt/dpkg locks to release..."
+while fuser /var/lib/dpkg/lock >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1 || fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do
+    sleep 3
+done
+
+# Non-interactive pre-seeding for iptables-persistent
+echo iptables-persistent iptables-persistent/autosave_v4 boolean true | debconf-set-selections
+echo iptables-persistent iptables-persistent/autosave_v6 boolean true | debconf-set-selections
+
+apt-get update -y || true
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" iptables-persistent curl jq || true
+
+netfilter-persistent save || true
+
+# 3. Retrieve IP Addresses
+LOCAL_IPV4=$(hostname -I | awk '{print $1}')
+IMDS_TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" 2>/dev/null || true)
+if [ -n "$${IMDS_TOKEN}" ]; then
+    PUBLIC_IPV4=$(curl -s -H "X-aws-ec2-metadata-token: $${IMDS_TOKEN}" http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || true)
+else
+    PUBLIC_IPV4=$(curl -s http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || true)
+fi
+
+echo "📌 Local IPv4: $${LOCAL_IPV4}"
+echo "📌 Public IPv4: $${PUBLIC_IPV4}"
+
+# 4. Install K3s Server
+echo "📦 Installing K3s Server..."
+export K3S_TOKEN="${k3s_token}"
+
+# Build TLS SAN arguments for public/private IPs and ALB DNS
+TLS_SANS="--tls-san $${LOCAL_IPV4}"
+if [ -n "$${PUBLIC_IPV4}" ]; then
+    TLS_SANS="$${TLS_SANS} --tls-san $${PUBLIC_IPV4}"
+fi
+if [ -n "${alb_dns_name}" ]; then
+    TLS_SANS="$${TLS_SANS} --tls-san ${alb_dns_name}"
+fi
+
+curl -sfL https://get.k3s.io | sh -s - server \
+    --token "$${K3S_TOKEN}" \
+    --node-ip "$${LOCAL_IPV4}" \
+    --advertise-address "$${LOCAL_IPV4}" \
+    --write-kubeconfig-mode "0644" \
+    --flannel-backend "vxlan" \
+    --kubelet-arg "fail-swap-on=false" \
+    --kube-apiserver-arg "service-node-port-range=30000-32767" \
+    $${TLS_SANS}
+
+# Ensure kubectl and k3s are accessible system-wide
+ln -sf /usr/local/bin/k3s /usr/bin/k3s
+ln -sf /usr/local/bin/kubectl /usr/bin/kubectl
+
+# 5. Wait for K3s API to become ready
+echo "⏳ Waiting for K3s node to be ready..."
+until /usr/local/bin/kubectl get nodes 2>/dev/null | grep -q " Ready"; do
+    sleep 3
+done
+
+# Label this node as control-plane / core
+/usr/local/bin/kubectl label node $(hostname) role=core --overwrite || true
+/usr/local/bin/kubectl label node $(hostname) node-role.kubernetes.io/master=true --overwrite || true
+
+# 6. Copy and prepare kubeconfig for external access and ubuntu user
+mkdir -p /home/ubuntu/.kube
+cp /etc/rancher/k3s/k3s.yaml /home/ubuntu/.kube/config
+if [ -n "$${PUBLIC_IPV4}" ]; then
+    sed -i "s/127.0.0.1/$${PUBLIC_IPV4}/g" /home/ubuntu/.kube/config
+fi
+chown -R ubuntu:ubuntu /home/ubuntu/.kube
+chmod 600 /home/ubuntu/.kube/config
+
+echo 'export KUBECONFIG=/etc/rancher/k3s/k3s.yaml' >> /etc/environment
+echo 'export KUBECONFIG=/home/ubuntu/.kube/config' >> /home/ubuntu/.bashrc
+
+# 7. Install Argo CD
+echo "📦 Installing Argo CD..."
+/usr/local/bin/kubectl create namespace argocd || true
+/usr/local/bin/kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+
+# Patch Argo CD server service to NodePort 30443 for direct browser access
+/usr/local/bin/kubectl patch svc argocd-server -n argocd -p '{"spec": {"type": "NodePort", "ports": [{"port": 443, "targetPort": 8080, "nodePort": 30443, "name": "https"}]}}' || true
+
+# Wait for Argo CD server deployment (non-blocking after timeout)
+/usr/local/bin/kubectl wait --for=condition=available --timeout=300s deployment/argocd-server -n argocd || true
+
+echo "🎉 Railbound K3s Master & Argo CD bootstrap completed successfully!"
