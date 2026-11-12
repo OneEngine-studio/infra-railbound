@@ -1,0 +1,29 @@
+${prelude}
+
+# ---- k3s server ---------------------------------------------------------------------------------------------------------
+cat >/etc/rancher/k3s/config.yaml <<EOF
+token: "${k3s_token}"
+write-kubeconfig-mode: "0644"
+disable:
+  - traefik
+tls-san:
+  - "${server_private_ip}"
+node-label:
+  - "role=core"
+EOF
+
+%{ if k3s_version != "" ~}
+export INSTALL_K3S_VERSION="${k3s_version}"
+%{ else ~}
+export INSTALL_K3S_CHANNEL="${k3s_channel}"
+%{ endif ~}
+curl -sfL https://get.k3s.io | sh -s - server
+
+mkdir -p /etc/systemd/system/k3s.service.d
+cat >/etc/systemd/system/k3s.service.d/10-addresses.conf <<'EOF'
+[Service]
+ExecStartPre=-/usr/local/bin/railbound-set-ip.sh
+EOF
+systemctl daemon-reload
+
+touch /opt/railbound/.init-done

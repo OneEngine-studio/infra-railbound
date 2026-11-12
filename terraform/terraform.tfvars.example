@@ -1,0 +1,12 @@
+# Copy to terraform.tfvars for local runs (the workflow uses the defaults unless you change them in variables.tf).
+# terraform.tfvars is ignored by git.
+
+region = "ap-south-1"
+
+# Both nodes types must be Free Plan eligible: t3.micro, t3.small, c7i-flex.large, m7i-flex.large (x86_64 only).
+server_instance_type = "c7i-flex.large" # 2 vCPU, 4 GiB
+worker_instance_type = "c7i-flex.large" # 2 vCPU, 4 GiB
+worker_count         = 2
+
+# kubectl from your PC (optional). Example: admin_cidrs = ["203.0.113.7/32"]
+admin_cidrs = []
