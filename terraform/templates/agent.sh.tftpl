@@ -1,0 +1,25 @@
+${prelude}
+
+# ---- k3s agent (worker): runs the Agones game servers -------------------------------------------------------------------
+cat >/etc/rancher/k3s/config.yaml <<EOF
+server: "https://${server_private_ip}:6443"
+token: "${k3s_token}"
+node-label:
+  - "role=game"
+EOF
+
+%{ if k3s_version != "" ~}
+export INSTALL_K3S_VERSION="${k3s_version}"
+%{ else ~}
+export INSTALL_K3S_CHANNEL="${k3s_channel}"
+%{ endif ~}
+curl -sfL https://get.k3s.io | sh -s - agent
+
+mkdir -p /etc/systemd/system/k3s-agent.service.d
+cat >/etc/systemd/system/k3s-agent.service.d/10-addresses.conf <<'EOF'
+[Service]
+ExecStartPre=-/usr/local/bin/railbound-set-ip.sh
+EOF
+systemctl daemon-reload
+
+touch /opt/railbound/.init-done
