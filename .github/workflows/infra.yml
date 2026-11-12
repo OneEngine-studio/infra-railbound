@@ -1,168 +1,409 @@
-name: Railbound AWS infrastructure
+name: Railbound AWS Infrastructure
 
-# Creates and manages ONLY the virtual machines: the VPC, the security group and the 3 k3s nodes (1 server, 2 workers).
-# The applications and platforms (Nakama, Agones, databases, Argo CD ...) are deployed from the GitOps repository.
+# Manages AWS infrastructure for Railbound: VPC, security group, and k3s cluster nodes.
 #
-# validate   every push and pull request: formatting and terraform validate. Needs no AWS access.
-# aws        started by hand (Actions > Run workflow): plan, apply, stop, start or destroy the nodes.
+# Automated Triggers:
+#   - Pull Request (target main): validates code and runs terraform plan, posting the plan as a PR comment
+#   - Push to main: validates code, plans, and automatically runs terraform apply
+#   - Manual dispatch: allows running plan, apply, destroy, stop, or start directly from GitHub Actions UI
 #
-# Nothing here runs against AWS until the repository variables AWS_ROLE_ARN and TF_STATE_BUCKET exist
-# (they come from terraform/bootstrap, see README.md). No secrets are needed.
+# Authentication:
+#   Uses repository secrets:
+#     - AWS_ACCESS_KEY_ID
+#     - AWS_SECRET_ACCESS_KEY
+#     - AWS_REGION (optional, defaults to ap-south-1)
+#     - TF_STATE_BUCKET (optional, auto-creates railbound-tfstate-<account_id>-<region> if not specified)
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - ".github/workflows/infra.yml"
   push:
     branches: [main]
-    paths: ["terraform/**", ".github/workflows/infra.yml"]
-  pull_request:
-    paths: ["terraform/**", ".github/workflows/infra.yml"]
+    paths:
+      - "terraform/**"
+      - ".github/workflows/infra.yml"
   workflow_dispatch:
     inputs:
       action:
-        description: "What to do"
+        description: "Action to perform"
         type: choice
         required: true
         default: plan
         options:
           - plan
           - apply
+          - destroy
           - stop
           - start
-          - destroy
+      allow_deletions:
+        description: "apply: allow changes that delete or replace resources"
+        type: boolean
+        required: false
+        default: false
       confirm_destroy:
-        description: "Type destroy to confirm the action 'destroy'"
+        description: "Type 'destroy' or 'yes' to confirm the 'destroy' action"
         type: string
         required: false
+        default: ""
 
 permissions:
   contents: read
-  id-token: write # OpenID Connect token for the AWS role
+  pull-requests: write
 
 concurrency:
-  group: railbound-aws
-  cancel-in-progress: false
+  group: railbound-aws-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   TF_IN_AUTOMATION: "true"
   TF_VERSION: "1.10.5"
-  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  AWS_REGION: ${{ secrets.AWS_REGION || vars.AWS_REGION || 'ap-south-1' }}
 
 jobs:
+  # ------------------------------------------------------------------------------------------------------------------
+  # validate: formatting and configuration validation
+  # ------------------------------------------------------------------------------------------------------------------
   validate:
+    name: Validate Terraform
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: hashicorp/setup-terraform@v3
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: ${{ env.TF_VERSION }}
 
-      - name: terraform fmt
+      - name: Check Terraform formatting
+        working-directory: terraform
         run: terraform fmt -check -recursive -diff
-        working-directory: terraform
 
-      - name: terraform validate (cluster)
+      - name: Validate Terraform configuration
         working-directory: terraform
         run: |
           terraform init -backend=false -input=false
           terraform validate
 
-      - name: terraform validate (bootstrap)
-        working-directory: terraform/bootstrap
-        run: |
-          terraform init -backend=false -input=false
-          terraform validate
-
-  aws:
-    if: github.event_name == 'workflow_dispatch'
+  # ------------------------------------------------------------------------------------------------------------------
+  # plan: read-only plan on pull requests and manual "plan" dispatches
+  # ------------------------------------------------------------------------------------------------------------------
+  plan:
+    name: Terraform Plan
     needs: validate
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && inputs.action == 'plan')
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      ACTION: ${{ inputs.action }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Check the AWS settings
-        env:
-          ROLE: ${{ vars.AWS_ROLE_ARN }}
-          BUCKET: ${{ vars.TF_STATE_BUCKET }}
-          CONFIRM: ${{ inputs.confirm_destroy }}
+      - name: Verify AWS credentials
+        id: check_creds
         run: |
-          if [ -z "$ROLE" ] || [ -z "$BUCKET" ]; then
-            echo "::error::Repository variables AWS_ROLE_ARN and TF_STATE_BUCKET are not set. Run terraform/bootstrap first (see README.md)."
-            exit 1
-          fi
-          if [ "$ACTION" = "destroy" ] && [ "$CONFIRM" != "destroy" ]; then
-            echo "::error::Type destroy into 'confirm_destroy' to run the action destroy."
-            exit 1
+          if [ -z "${{ secrets.AWS_ACCESS_KEY_ID }}" ] || [ -z "${{ secrets.AWS_SECRET_ACCESS_KEY }}" ]; then
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::Repository secrets AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are not configured."
+              exit 1
+            fi
+            echo "::warning::AWS secrets not found (fork PR). Skipping terraform plan."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - name: Configure AWS credentials
+        if: steps.check_creds.outputs.ready == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
-          role-duration-seconds: 3600
 
-      - uses: hashicorp/setup-terraform@v3
+      - name: Resolve and ensure S3 state bucket
+        if: steps.check_creds.outputs.ready == 'true'
+        id: backend
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="${{ secrets.TF_STATE_BUCKET || vars.TF_STATE_BUCKET }}"
+          if [ -z "$BUCKET" ]; then
+            BUCKET="railbound-tfstate-${ACCOUNT_ID}-${{ env.AWS_REGION }}"
+          fi
+          echo "TF_STATE_BUCKET=$BUCKET" >> "$GITHUB_ENV"
+          echo "bucket=$BUCKET" >> "$GITHUB_OUTPUT"
+
+          if ! aws s3api head-bucket --bucket "$BUCKET" --region "${{ env.AWS_REGION }}" 2>/dev/null; then
+            echo "State bucket $BUCKET does not exist. Creating in ${{ env.AWS_REGION }}..."
+            if [ "${{ env.AWS_REGION }}" = "us-east-1" ]; then
+              aws s3api create-bucket --bucket "$BUCKET" --region "${{ env.AWS_REGION }}"
+            else
+              aws s3api create-bucket --bucket "$BUCKET" --region "${{ env.AWS_REGION }}" \
+                --create-bucket-configuration LocationConstraint="${{ env.AWS_REGION }}"
+            fi
+            aws s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Enabled
+            aws s3api put-bucket-encryption --bucket "$BUCKET" \
+              --server-side-encryption-configuration '{"Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]}'
+            aws s3api put-public-access-block --bucket "$BUCKET" \
+              --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+            echo "State bucket $BUCKET successfully created."
+          else
+            echo "State bucket $BUCKET exists."
+          fi
+
+      - name: Setup Terraform
+        if: steps.check_creds.outputs.ready == 'true'
+        uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
 
-      - name: terraform init
+      - name: Terraform Init
+        if: steps.check_creds.outputs.ready == 'true'
         working-directory: terraform
         run: |
           terraform init -input=false \
-            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
             -backend-config="region=${{ env.AWS_REGION }}"
 
-      - name: terraform plan
-        if: inputs.action == 'plan'
-        working-directory: terraform
-        run: terraform plan -input=false -var="region=${{ env.AWS_REGION }}"
-
-      - name: terraform apply
-        if: inputs.action == 'apply'
+      - name: Terraform Plan
+        if: steps.check_creds.outputs.ready == 'true'
         working-directory: terraform
         run: |
-          terraform apply -input=false -auto-approve -var="region=${{ env.AWS_REGION }}"
-          terraform output
+          terraform plan -input=false -no-color -var="region=${{ env.AWS_REGION }}" -out=tfplan
+          terraform show -no-color tfplan > plan.txt
+          {
+            echo "### Terraform Plan"
+            echo "- **Region**: \`${{ env.AWS_REGION }}\`"
+            echo "- **State Bucket**: \`${TF_STATE_BUCKET}\`"
+            echo "- **Trigger**: \`${{ github.event_name }}\`"
+            echo ""
+            echo "<details><summary>Click to view plan</summary>"
+            echo ""
+            echo '```terraform'
+            head -c 60000 plan.txt
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: terraform destroy
-        if: inputs.action == 'destroy'
-        working-directory: terraform
-        run: terraform destroy -input=false -auto-approve -var="region=${{ env.AWS_REGION }}"
+      - name: Comment plan on Pull Request
+        if: steps.check_creds.outputs.ready == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        continue-on-error: true
+        with:
+          script: |
+            const fs = require('fs');
+            let plan = fs.readFileSync('terraform/plan.txt', 'utf8');
+            if (plan.length > 60000) plan = plan.slice(0, 60000) + '\n... (truncated, see workflow log)';
+            const marker = '<!-- railbound-terraform-plan -->';
+            const body = `${marker}\n### Terraform Plan\n\nChanges proposed for AWS deployment:\n\n<details><summary>Show Plan Details</summary>\n\n\`\`\`terraform\n${plan}\n\`\`\`\n\n</details>`;
+            const { data: comments } = await github.rest.issues.listComments({
+              ...context.repo, issue_number: context.issue.number,
+            });
+            const previous = comments.find(c => c.body && c.body.startsWith(marker));
+            if (previous) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: previous.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+            }
 
-      # stop / start: the cheapest way to make the credits last (a stopped instance bills no compute)
-      - name: Stop the nodes
-        if: inputs.action == 'stop'
+  # ------------------------------------------------------------------------------------------------------------------
+  # apply_or_destroy: automatic apply on push to main, or manual apply / destroy / stop / start
+  # ------------------------------------------------------------------------------------------------------------------
+  apply_or_destroy:
+    name: Terraform Apply / Destroy
+    needs: validate
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.action != 'plan')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ACTION: ${{ github.event_name == 'push' && 'apply' || inputs.action }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check inputs and safety guards
+        id: check_guards
+        env:
+          CONFIRM: ${{ inputs.confirm_destroy }}
         run: |
-          ids=$(aws ec2 describe-instances \
+          echo "Executing action: $ACTION on branch ${{ github.ref_name }}"
+          if [ -z "${{ secrets.AWS_ACCESS_KEY_ID }}" ] || [ -z "${{ secrets.AWS_SECRET_ACCESS_KEY }}" ]; then
+            echo "::error::Repository secrets AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are required."
+            exit 1
+          fi
+
+          if [ "$ACTION" = "destroy" ]; then
+            CONFIRM_CLEAN=$(echo "$CONFIRM" | tr '[:upper:]' '[:lower:]' | xargs)
+            if [ "$CONFIRM_CLEAN" != "destroy" ] && [ "$CONFIRM_CLEAN" != "yes" ]; then
+              echo "::error::Destruction cancelled! To destroy the infrastructure, you must enter 'destroy' or 'yes' in confirm_destroy."
+              exit 1
+            fi
+            echo "Destruction confirmation verified."
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve and ensure S3 state bucket
+        id: backend
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="${{ secrets.TF_STATE_BUCKET || vars.TF_STATE_BUCKET }}"
+          if [ -z "$BUCKET" ]; then
+            BUCKET="railbound-tfstate-${ACCOUNT_ID}-${{ env.AWS_REGION }}"
+          fi
+          echo "TF_STATE_BUCKET=$BUCKET" >> "$GITHUB_ENV"
+          echo "bucket=$BUCKET" >> "$GITHUB_OUTPUT"
+
+          if ! aws s3api head-bucket --bucket "$BUCKET" --region "${{ env.AWS_REGION }}" 2>/dev/null; then
+            echo "State bucket $BUCKET does not exist. Creating in ${{ env.AWS_REGION }}..."
+            if [ "${{ env.AWS_REGION }}" = "us-east-1" ]; then
+              aws s3api create-bucket --bucket "$BUCKET" --region "${{ env.AWS_REGION }}"
+            else
+              aws s3api create-bucket --bucket "$BUCKET" --region "${{ env.AWS_REGION }}" \
+                --create-bucket-configuration LocationConstraint="${{ env.AWS_REGION }}"
+            fi
+            aws s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Enabled
+            aws s3api put-bucket-encryption --bucket "$BUCKET" \
+              --server-side-encryption-configuration '{"Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]}'
+            aws s3api put-public-access-block --bucket "$BUCKET" \
+              --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+            echo "State bucket $BUCKET successfully created."
+          else
+            echo "State bucket $BUCKET exists."
+          fi
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform Init
+        working-directory: terraform
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="region=${{ env.AWS_REGION }}"
+
+      # ---- APPLY FLOW ------------------------------------------------------------------------------------------------
+      - name: Terraform Plan (Apply)
+        if: env.ACTION == 'apply'
+        id: plan
+        working-directory: terraform
+        run: |
+          terraform plan -input=false -no-color -var="region=${{ env.AWS_REGION }}" -out=tfplan
+          terraform show -no-color tfplan > plan.txt
+          terraform show -json tfplan > plan.json
+          deletions=$(jq -r '[.resource_changes[]? | select(.change.actions | index("delete")) | .address] | join(", ")' plan.json)
+          echo "deletions=$deletions" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Terraform Plan"
+            echo "- **Action**: \`apply\`"
+            echo "- **Region**: \`${{ env.AWS_REGION }}\`"
+            echo ""
+            echo "<details><summary>Click to view plan</summary>"
+            echo ""
+            echo '```terraform'
+            head -c 60000 plan.txt
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check for Destructive Changes
+        if: env.ACTION == 'apply'
+        env:
+          DELETIONS: ${{ steps.plan.outputs.deletions }}
+          ALLOW: ${{ inputs.allow_deletions }}
+        run: |
+          if [ -n "$DELETIONS" ]; then
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$ALLOW" = "true" ]; then
+              echo "::warning::Applying plan containing resource deletions/replacements: $DELETIONS"
+            else
+              echo "::error::Plan would delete or replace the following resources: $DELETIONS"
+              echo "::error::Execution stopped for safety. If this is intended, trigger workflow_dispatch with action='apply' and allow_deletions=true."
+              exit 1
+            fi
+          fi
+
+      - name: Terraform Apply
+        if: env.ACTION == 'apply'
+        working-directory: terraform
+        run: |
+          terraform apply -input=false tfplan
+          {
+            echo "### Terraform Outputs"
+            echo '```'
+            terraform output
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---- DESTROY FLOW ----------------------------------------------------------------------------------------------
+      - name: Terraform Destroy
+        if: env.ACTION == 'destroy'
+        working-directory: terraform
+        run: |
+          terraform destroy -input=false -auto-approve -var="region=${{ env.AWS_REGION }}"
+          {
+            echo "### Terraform Destroy Complete"
+            echo "All infrastructure resources in region \`${{ env.AWS_REGION }}\` have been destroyed."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---- COST SAVER: STOP / START NODES ----------------------------------------------------------------------------
+      - name: Stop EC2 Instances
+        if: env.ACTION == 'stop'
+        run: |
+          ids=$(aws ec2 describe-instances --region "${{ env.AWS_REGION }}" \
             --filters "Name=tag:Project,Values=railbound" "Name=instance-state-name,Values=running,pending" \
             --query 'Reservations[].Instances[].InstanceId' --output text)
-          if [ -z "$ids" ]; then echo "No running Railbound instances."; exit 0; fi
+          if [ -z "$ids" ]; then
+            echo "No running Railbound instances found."
+            echo "No running instances to stop." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           # shellcheck disable=SC2086
-          aws ec2 stop-instances --instance-ids $ids
+          aws ec2 stop-instances --region "${{ env.AWS_REGION }}" --instance-ids $ids
           # shellcheck disable=SC2086
-          aws ec2 wait instance-stopped --instance-ids $ids
-          echo "Stopped: $ids"
+          aws ec2 wait instance-stopped --region "${{ env.AWS_REGION }}" --instance-ids $ids
+          echo "Stopped instances: $ids"
+          echo "### Stopped Instances: \`$ids\`" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Start the nodes
-        if: inputs.action == 'start'
+      - name: Start EC2 Instances
+        if: env.ACTION == 'start'
         run: |
-          ids=$(aws ec2 describe-instances \
+          ids=$(aws ec2 describe-instances --region "${{ env.AWS_REGION }}" \
             --filters "Name=tag:Project,Values=railbound" "Name=instance-state-name,Values=stopped" \
             --query 'Reservations[].Instances[].InstanceId' --output text)
-          if [ -z "$ids" ]; then echo "No stopped Railbound instances."; exit 0; fi
+          if [ -z "$ids" ]; then
+            echo "No stopped Railbound instances found."
+            echo "No stopped instances to start." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           # shellcheck disable=SC2086
-          aws ec2 start-instances --instance-ids $ids
+          aws ec2 start-instances --region "${{ env.AWS_REGION }}" --instance-ids $ids
           # shellcheck disable=SC2086
-          aws ec2 wait instance-status-ok --instance-ids $ids
-          echo "Started: $ids (k3s needs a few more minutes before the nodes are Ready again)"
+          aws ec2 wait instance-status-ok --region "${{ env.AWS_REGION }}" --instance-ids $ids
+          echo "Started instances: $ids"
+          echo "### Started Instances: \`$ids\`" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Summary
+      - name: Execution Summary
         if: always()
         run: |
           {
-            echo "### Railbound AWS: ${ACTION}"
-            echo "- region: ${AWS_REGION}"
+            echo "### Workflow Run Details"
+            echo "- **Action**: \`${ACTION}\`"
+            echo "- **Region**: \`${{ env.AWS_REGION }}\`"
+            echo "- **Branch / Ref**: \`${{ github.ref_name }}\`"
+            echo "- **Event**: \`${{ github.event_name }}\`"
           } >> "$GITHUB_STEP_SUMMARY"

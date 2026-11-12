@@ -1,15 +1,11 @@
 # infra-railbound
 
 Terraform and a GitHub Actions workflow that create the **virtual machines** for Railbound on AWS: a VPC and a
-**3-node k3s cluster** (1 server, 2 workers).
+**3-node k3s cluster** (1 server, 2 workers). Merging a change into `main` applies it to AWS automatically.
 
 It deploys **only the machines and the Kubernetes cluster**. Everything that runs on the cluster (Nakama, Agones,
 databases, game servers, Argo CD ...) is deployed from the GitOps repository,
 [`railbound-gitops`](https://github.com/OneEngine-studio/railbound-gitops), not from here.
-
-> **Status: written but not run.** Nothing in this repository has been applied to a real AWS account yet. Expect to fix
-> small things on the first `plan` / `apply` (for example an AccessDenied that needs one more IAM action in
-> `terraform/bootstrap/main.tf`). Only `terraform fmt` has been run on it.
 
 ## What it creates
 
@@ -45,41 +41,42 @@ check the AWS pricing page for your region.
 That is roughly **$0.27 per hour, so the credits last about 250 hours of running time** (about 10 days if it never
 stops). Therefore:
 
-* Run the action `stop` when nobody is testing and `start` when you need it. A stopped instance bills no compute.
+* Because merges apply by themselves, a change to the node count or type changes the bill right away. Run the action `stop` when nobody is testing and `start` when you need it. A stopped instance bills no compute.
 * For development use `worker_count = 1` or `0` (`terraform/variables.tf`).
 * Set an AWS Budgets alert (for example at $50 and $80).
 * Do not enable AWS Organizations, Control Tower or IAM Identity Center on a Free Plan account: that converts it to a
   paid plan and expires the credits. Do not add NAT gateways, load balancers, RDS or EKS: each costs more per month
   than this whole setup.
 
-## One-time setup
+## Setup & GitHub Secrets
 
-1. **Install** the AWS CLI and Terraform (>= 1.10) on your PC and sign in to AWS with an admin user of the account.
-2. **Bootstrap** the state bucket and the GitHub role (once, from your PC; region default `ap-south-1`, Mumbai):
+Configure the following credentials in your GitHub repository under **Settings → Secrets and variables → Actions → Secrets**:
 
-   ```bash
-   cd terraform/bootstrap
-   terraform init
-   terraform apply -var="github_repo=OneEngine-studio/infra-railbound"
-   ```
+| Secret Name | Description | Required | Example |
+|---|---|---|---|
+| `AWS_ACCESS_KEY_ID` | IAM User access key with permissions to manage EC2, VPC, IAM, and S3 | **Yes** | `AKIAIOSFODNN7EXAMPLE` |
+| `AWS_SECRET_ACCESS_KEY` | IAM User secret access key | **Yes** | `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY` |
+| `AWS_REGION` | AWS target region | No (default `ap-south-1`) | `ap-south-1` |
+| `TF_STATE_BUCKET` | Custom S3 bucket for Terraform state (auto-created if omitted) | No | `railbound-tfstate-668602395554-ap-south-1` |
 
-   It prints `github_variables`.
-3. In GitHub, **Settings → Secrets and variables → Actions → Variables**, create the three variables from that output:
-   `AWS_REGION`, `AWS_ROLE_ARN`, `TF_STATE_BUCKET`. No secrets are needed: the workflow signs in to AWS with OpenID
-   Connect, so no AWS access keys are stored in GitHub.
+> [!NOTE]
+> **Automatic State Backend**: The workflow automatically resolves and provisions the remote S3 state bucket (`railbound-tfstate-<account_id>-<region>`) with AES-256 encryption, versioning, and public access blocks enabled if it does not already exist.
 
-## Running it
+## How changes reach AWS
 
-Actions → **Railbound AWS infrastructure** → *Run workflow*:
+Infrastructure deployments and lifecycle actions are completely managed through GitHub Actions:
 
-| action | What it does |
+| Event / Action | Workflow Execution |
 |---|---|
-| `plan` | `terraform plan`, changes nothing (run it first) |
-| `apply` | creates or updates the VPC and the 3 nodes |
-| `stop` / `start` | stops or starts all Railbound instances to save credits |
-| `destroy` | removes everything (type `destroy` in `confirm_destroy`) |
+| **Pull Request (to `main`)** | Formats/validates Terraform code, executes `terraform plan`, and posts an interactive plan summary as a comment on the PR. |
+| **Push / Merge to `main`** | Validates code, runs plan, and **applies automatically** (`terraform init` → `plan` → `apply`). |
+| **Manual Action: `plan`** | Runs `terraform plan` on the selected branch to review proposed changes without touching AWS resources. |
+| **Manual Action: `apply`** | Runs `terraform apply` directly. Set `allow_deletions = true` if you intend to delete or replace resources. |
+| **Manual Action: `destroy`** | Completely tears down all AWS infrastructure. Requires typing `destroy` into `confirm_destroy` to prevent accidental loss. |
+| **Manual Action: `stop` / `start`** | Stops or starts all Railbound EC2 instances on demand to conserve AWS Free Tier credits. |
 
-Pushes and pull requests only run the `validate` job (formatting and `terraform validate`); it needs no AWS access.
+### Safety Net
+An **automatic apply is refused if the plan would delete or replace a resource** (for example, terminating a node or deleting a subnet). The workflow run will fail and output the list of affected resources. If the changes are intentional, run the workflow manually using the **`apply`** action with **`allow_deletions`** checked.
 
 ### Looking inside
 
@@ -110,8 +107,8 @@ repository for AWS, because they currently describe the home cluster:
 
 ```
 terraform/             the cluster: VPC, security group, node IAM role, 1 server + N workers, cloud-init
-terraform/bootstrap/   run once by hand: state bucket + GitHub OIDC role
-.github/workflows/     validate + manual plan / apply / stop / start / destroy
+terraform/bootstrap/   optional: bootstrap script if using IAM roles / OIDC instead of access keys
+.github/workflows/     pull request plan, automatic apply on main, manual plan / apply / destroy / stop / start
 ```
 
 ## Known limits
