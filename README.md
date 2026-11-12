@@ -78,22 +78,46 @@ Infrastructure deployments and lifecycle actions are completely managed through 
 ### Safety Net
 An **automatic apply is refused if the plan would delete or replace a resource** (for example, terminating a node or deleting a subnet). The workflow run will fail and output the list of affected resources. If the changes are intentional, run the workflow manually using the **`apply`** action with **`allow_deletions`** checked.
 
-### Looking inside
+### Cluster Access & SSH Keys
+
+When `terraform apply` finishes (or when triggered via GitHub Actions), the workflow outputs and generates downloadable artifacts containing:
+* `id_rsa`: The 4096-bit RSA SSH private key
+* `id_rsa.pub`: The Master node SSH public key
+* `cluster_access.txt`: Ready-to-use SSH commands and Argo CD connection links
 
 ```bash
-# shell on the server node, no SSH needed (AWS CLI + Session Manager plugin); the instance id is in the apply output
-aws ssm start-session --region ap-south-1 --target <server instance id>
-sudo -i
-export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
-kubectl get nodes -L role        # 3 nodes Ready after a few minutes
-tail -n 100 /var/log/railbound-init.log
+# 1. Download id_rsa from the GitHub Actions Artifacts section and set permissions:
+chmod 600 id_rsa
+
+# 2. SSH into the master node:
+ssh -i id_rsa ubuntu@<master_public_ip>
+
+# 3. SSH into worker nodes:
+ssh -i id_rsa ubuntu@<worker_public_ip>
+
+# 4. Or use AWS SSM Session Manager (no SSH key needed):
+aws ssm start-session --region ap-south-1 --target <server_instance_id>
 ```
+
+### Automated Argo CD Setup (via Cloud-Init)
+
+Cloud-init installs k3s and bootstraps **Argo CD** automatically on the master node during initial startup.
+
+* **Argo CD Web UI (NodePort)**: `https://<master_public_ip>:30443`
+* **Argo CD Port-Forward (Localhost)**:
+  ```bash
+  ssh -L 8080:localhost:8080 -i id_rsa ubuntu@<master_public_ip> 'kubectl port-forward svc/argocd-server -n argocd 8080:443'
+  # Then open https://localhost:8080 in your browser
+  ```
+* **Retrieve Initial Admin Password**:
+  ```bash
+  ssh -i id_rsa ubuntu@<master_public_ip> 'sudo kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d && echo'
+  ```
+  *(Default username is `admin`)*
 
 ## After `apply`: hand the cluster to the GitOps repository
 
-Not automated here on purpose. To get the platform running, install Argo CD on the new cluster and apply the root app of
-`railbound-gitops` (`cluster/root-app.yaml`), the same way as on the home cluster. Things to check in the GitOps
-repository for AWS, because they currently describe the home cluster:
+Once Argo CD is up, configure the root app of `railbound-gitops` (`cluster/root-app.yaml`) to deploy your game platforms:
 
 | Where | Home cluster | On AWS |
 |---|---|---|

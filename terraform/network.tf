@@ -76,7 +76,27 @@ resource "aws_vpc_security_group_ingress_rule" "game" {
   description       = "Agones game servers (Netcode over UDP)"
 }
 
-# Optional: kubectl from your own machine. There is no SSH rule at all; use SSM Session Manager.
+# SSH Access (Port 22) to cluster nodes
+resource "aws_vpc_security_group_ingress_rule" "ssh" {
+  security_group_id = aws_security_group.nodes.id
+  cidr_ipv4         = "0.0.0.0/0"
+  ip_protocol       = "tcp"
+  from_port         = 22
+  to_port           = 22
+  description       = "SSH access to nodes"
+}
+
+# Argo CD Web UI NodePort (Port 30443)
+resource "aws_vpc_security_group_ingress_rule" "argocd_https" {
+  security_group_id = aws_security_group.nodes.id
+  cidr_ipv4         = "0.0.0.0/0"
+  ip_protocol       = "tcp"
+  from_port         = 30443
+  to_port           = 30443
+  description       = "Argo CD HTTPS NodePort"
+}
+
+# Optional: kubectl from your own machine.
 resource "aws_vpc_security_group_ingress_rule" "kube_api" {
   for_each = toset(var.admin_cidrs)
 

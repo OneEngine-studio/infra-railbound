@@ -26,4 +26,31 @@ ExecStartPre=-/usr/local/bin/railbound-set-ip.sh
 EOF
 systemctl daemon-reload
 
+# Configure kubeconfig for root and ubuntu user
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+mkdir -p /home/ubuntu/.kube /root/.kube
+cp /etc/rancher/k3s/k3s.yaml /home/ubuntu/.kube/config
+cp /etc/rancher/k3s/k3s.yaml /root/.kube/config
+chown -R ubuntu:ubuntu /home/ubuntu/.kube
+chmod 600 /home/ubuntu/.kube/config /root/.kube/config
+echo "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> /home/ubuntu/.bashrc
+echo "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> /root/.bashrc
+
+# Wait for k3s API and master node to become Ready
+echo "Waiting for k3s master node to be Ready..."
+until kubectl get nodes --no-headers 2>/dev/null | grep -q "Ready"; do
+  sleep 3
+done
+
+# ---- Argo CD Installation -----------------------------------------------------------------------------------------------
+echo "Installing Argo CD..."
+kubectl create namespace argocd || true
+kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+
+# Expose Argo CD Web UI via NodePort 30443
+kubectl patch svc argocd-server -n argocd -p '{"spec": {"type": "NodePort", "ports": [{"port": 443, "targetPort": 8080, "nodePort": 30443, "name": "https"}]}}' || true
+
+# Wait for Argo CD server deployment
+kubectl wait --for=condition=available --timeout=300s deployment/argocd-server -n argocd || true
+
 touch /opt/railbound/.init-done

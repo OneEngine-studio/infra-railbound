@@ -81,6 +81,12 @@ variable "game_port_max" {
 
 # ---- access ----------------------------------------------------------------------------------------------------------
 
+variable "ssh_public_key" {
+  description = "Optional custom SSH public key. If empty, a new 4096-bit RSA key pair is automatically generated."
+  type        = string
+  default     = ""
+}
+
 variable "admin_cidrs" {
   description = "CIDR blocks that may reach the Kubernetes API (TCP 6443), for example [\"203.0.113.7/32\"]. Empty = nobody; use AWS Systems Manager (no SSH port is ever opened)."
   type        = list(string)
