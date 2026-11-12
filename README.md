@@ -72,7 +72,7 @@ Infrastructure deployments and lifecycle actions are completely managed through 
 | **Push / Merge to `main`** | Validates code, runs plan, and **applies automatically** (`terraform init` → `plan` → `apply`). |
 | **Manual Action: `plan`** | Runs `terraform plan` on the selected branch to review proposed changes without touching AWS resources. |
 | **Manual Action: `apply`** | Runs `terraform apply` directly. Set `allow_deletions = true` if you intend to delete or replace resources. |
-| **Manual Action: `destroy`** | Completely tears down all AWS infrastructure. Requires typing `destroy` into `confirm_destroy` to prevent accidental loss. |
+| **Manual Action: `destroy`** | Completely tears down all AWS infrastructure. Simply select `destroy` in the Action dropdown. |
 | **Manual Action: `stop` / `start`** | Stops or starts all Railbound EC2 instances on demand to conserve AWS Free Tier credits. |
 
 ### Safety Net

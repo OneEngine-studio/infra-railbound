@@ -43,11 +43,6 @@ on:
         type: boolean
         required: false
         default: false
-      confirm_destroy:
-        description: "Type 'destroy' or 'yes' to confirm the 'destroy' action"
-        type: string
-        required: false
-        default: ""
 
 permissions:
   contents: read
@@ -230,8 +225,6 @@ jobs:
 
       - name: Check inputs and safety guards
         id: check_guards
-        env:
-          CONFIRM: ${{ inputs.confirm_destroy }}
         run: |
           echo "Executing action: $ACTION on branch ${{ github.ref_name }}"
           if [ -z "${{ secrets.AWS_ACCESS_KEY_ID }}" ] || [ -z "${{ secrets.AWS_SECRET_ACCESS_KEY }}" ]; then
@@ -240,12 +233,7 @@ jobs:
           fi
 
           if [ "$ACTION" = "destroy" ]; then
-            CONFIRM_CLEAN=$(echo "$CONFIRM" | tr '[:upper:]' '[:lower:]' | xargs)
-            if [ "$CONFIRM_CLEAN" != "destroy" ] && [ "$CONFIRM_CLEAN" != "yes" ]; then
-              echo "::error::Destruction cancelled! To destroy the infrastructure, you must enter 'destroy' or 'yes' in confirm_destroy."
-              exit 1
-            fi
-            echo "Destruction confirmation verified."
+            echo "Destruction action confirmed via dropdown. Proceeding to tear down infrastructure."
           fi
 
       - name: Configure AWS credentials
