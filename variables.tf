@@ -35,9 +35,9 @@ variable "master_instance_type" {
 }
 
 variable "worker_instance_type" {
-  description = "EC2 instance type for K3s workers"
+  description = "EC2 instance type for K3s workers (2 vCPU, 8GB RAM)"
   type        = string
-  default     = "c7i-flex.large"
+  default     = "m7i-flex.large"
 }
 
 variable "master_root_volume_size" {
