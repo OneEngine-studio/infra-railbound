@@ -133,4 +133,19 @@ echo "📦 Installing Argo CD..."
 # Wait for Argo CD server deployment (non-blocking after timeout)
 /usr/local/bin/kubectl wait --for=condition=available --timeout=300s deployment/argocd-server -n argocd || true
 
-echo "🎉 Railbound K3s Master & Argo CD bootstrap completed successfully!"
+# 8. Install Helm CLI & Agones Game Server System (with ClusterIP services to avoid port 80/443 clashes)
+echo "📦 Installing Helm CLI and Agones Game Server System..."
+curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash || true
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+helm repo add agones https://agones.dev/chart/stable || true
+helm repo update || true
+helm upgrade --install agones agones/agones \
+  --namespace agones-system \
+  --create-namespace \
+  --kubeconfig /etc/rancher/k3s/k3s.yaml \
+  --set agones.allocator.service.serviceType=ClusterIP \
+  --set agones.ping.http.serviceType=ClusterIP \
+  --set gameservers.minPort=7000 \
+  --set gameservers.maxPort=8000 || true
+
+echo "🎉 Railbound K3s Master, Argo CD & Agones bootstrap completed successfully!"
