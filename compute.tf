@@ -80,9 +80,26 @@ resource "aws_instance" "k3s_master" {
     k3s_token     = local.cluster_token
     alb_dns_name  = local.alb_dns
     instance_type = var.master_instance_type
+    public_ip     = aws_eip.master.public_ip
   })
 
   user_data_replace_on_change = true
+
+  # Pods reach the instance metadata (and so the IAM role credentials for the S3 backups) through one more network hop than the
+  # node itself; with the default hop limit of 1 their requests are dropped.
+  iam_instance_profile = aws_iam_instance_profile.node.name
+
+  metadata_options {
+    http_put_response_hop_limit = 2
+  }
+
+  # A running node must never be replaced by an ordinary apply: replacing it rebuilds k3s from scratch and loses everything
+  # stored in the cluster (CockroachDB / Nakama data). A newer Ubuntu image or an edit of the bootstrap script would otherwise
+  # trigger exactly that. To roll out a changed script or image on purpose, replace the node explicitly:
+  #   terraform apply -replace=aws_instance.k3s_master
+  lifecycle {
+    ignore_changes = [ami, user_data]
+  }
 
   tags = {
     Name = "${var.project_name}-${var.environment}-master"
@@ -115,9 +132,24 @@ resource "aws_instance" "k3s_workers" {
     k3s_token         = local.cluster_token
     worker_index      = count.index + 1
     instance_type     = var.worker_instance_type
+    public_ip         = aws_eip.workers[count.index].public_ip
   })
 
   user_data_replace_on_change = true
+
+  # Pods reach the instance metadata (and so the IAM role credentials for the S3 backups) through one more network hop than the
+  # node itself; with the default hop limit of 1 their requests are dropped.
+  iam_instance_profile = aws_iam_instance_profile.node.name
+
+  metadata_options {
+    http_put_response_hop_limit = 2
+  }
+
+  # see the master: ordinary applies must not replace a running worker
+  #   terraform apply -replace='aws_instance.k3s_workers[0]'
+  lifecycle {
+    ignore_changes = [ami, user_data]
+  }
 
   tags = {
     Name = "${var.project_name}-${var.environment}-worker-${count.index + 1}"

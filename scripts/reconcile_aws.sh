@@ -77,6 +77,22 @@ else
   echo "  No active EC2 instances found."
 fi
 
+# 2b. Release Elastic IPs (they keep billing while they exist, associated or not)
+echo "▶ Checking for Elastic IPs..."
+EIP_ALLOCS=$(aws ec2 describe-addresses --region "$REGION" \
+  --filters "Name=tag:Name,Values=${NAME_PREFIX}*" \
+  --query "Addresses[].AllocationId" \
+  --output text 2>/dev/null || true)
+
+if [ -n "$EIP_ALLOCS" ] && [ "$EIP_ALLOCS" != "None" ]; then
+  for ALLOC in $EIP_ALLOCS; do
+    echo "  Releasing Elastic IP: $ALLOC"
+    aws ec2 release-address --region "$REGION" --allocation-id "$ALLOC" 2>/dev/null || true
+  done
+else
+  echo "  No Elastic IPs found."
+fi
+
 # 3. Delete Key Pair
 echo "▶ Checking for EC2 Key Pairs..."
 KEY_NAMES=$(aws ec2 describe-key-pairs --region "$REGION" \

@@ -86,3 +86,66 @@ ssh -i k3s-cluster.pem ubuntu@<worker_public_ip>
   ssh -i k3s-cluster.pem ubuntu@<master_public_ip> 'sudo kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d && echo'
   ```
   *(Default username: `admin`)*
+
+---
+
+## 🛡️ Stability
+
+### Running nodes are never replaced by an ordinary apply
+`compute.tf` ignores changes to `ami` and `user_data` on the nodes. Without that, a newer Ubuntu image or an edit of a bootstrap
+script would make the next `apply` replace all three nodes, which rebuilds k3s and **loses the CockroachDB / Nakama data**.
+To roll out a changed script or image on purpose, replace one node explicitly:
+
+```bash
+terraform apply -replace=aws_instance.k3s_master
+terraform apply -replace='aws_instance.k3s_workers[0]'
+```
+
+On top of that the workflow refuses an automatic apply whose plan destroys or replaces an `aws_instance`, `aws_eip` or
+`aws_vpc`. Run it by hand with **allow_replace = true** only when that is intended. Pull requests get a plan summary
+(read it before you merge).
+
+### Elastic IPs (`eip.tf`)
+Every node has an Elastic IP, so the public addresses survive stop/start. The bootstrap scripts set it as the k3s
+`node-external-ip`, which Agones hands to the players as the game server address. An Elastic IP costs the same as the
+auto-assigned public IP while the node runs, and about $0.12/day per node while the node is stopped.
+
+### Migrating a cluster that was built before the Elastic IPs
+After the first apply that associates the Elastic IPs, the nodes' k3s configuration still holds the old addresses. Run the helper
+once (from this directory, with `k3s-cluster.pem` and `terraform output` available):
+
+```bash
+bash scripts/set_node_external_ips.sh
+```
+
+then recreate the idle game servers so they pick up the new address:
+
+```bash
+kubectl -n platform get gameservers --no-headers | awk '$2=="Ready"{print $1}' | xargs -r kubectl -n platform delete gameserver
+```
+
+The game client's fallback address (`ServerConfig.GameServerAddress` in the Unity project) should be set to the master's Elastic IP.
+
+---
+
+## 💾 Database backups
+
+The Nakama database (CockroachDB) lives on one node's disk, so it is backed up to S3 by a CronJob in the GitOps repo.
+This repo provides the access, with no keys stored anywhere:
+
+* `iam.tf`: an IAM role and instance profile on every node that may **write and read, but not delete,** backups in one bucket.
+* `compute.tf`: the profile is attached to the nodes and the instance-metadata hop limit is 2, so pods can reach the role
+  credentials (an in-place change, nothing is replaced).
+* **The bucket** `railbound-backups-<account>-<region>` is created by the workflow (step *Ensure Backup Bucket Exists*), not by
+  Terraform, so `terraform destroy` never deletes your backups. It is encrypted, private, and backups expire after 30 days.
+
+Needs the AWS key of the pipeline to be allowed to create IAM roles, instance profiles and `iam:PassRole`. If the plan or apply fails
+with `AccessDenied` on `iam:`, add those permissions to that user. How to switch the backup on and how to restore:
+`docs/backup-and-restore.md` in the GitOps repo.
+
+## ⏱️ Optional stop/start schedule (save credits)
+
+`.github/workflows/schedule.yaml` stops the cluster at night and starts it in the evening. It does nothing until you create the
+repository variable `SCHEDULE_ENABLED = true` (Settings, Secrets and variables, Actions, Variables). The default is stop at 01:00 and
+start at 18:00 Sri Lanka time; the file explains how to change it. Running 17 of 24 hours saves about 30 % of the credits. Matches
+end when the cluster stops. Use the manual **stop** / **start** actions of the main workflow for one-off stops.
