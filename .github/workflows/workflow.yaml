@@ -21,6 +21,11 @@ on:
           - "reconcile"
           - "stop"
           - "start"
+      allow_replace:
+        description: "Allow this apply to destroy or replace nodes, Elastic IPs or the VPC (wipes the cluster data on them!)"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   # ============================================================================
@@ -46,6 +51,50 @@ jobs:
 
       - name: Validate Syntax & Configuration
         run: terraform validate
+
+  # ============================================================================
+  # Stage 1b: Show what a pull request would change in AWS (read the plan before you merge)
+  # ============================================================================
+  plan:
+    name: "Terraform Plan (pull request)"
+    needs: validate
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - name: Checkout Infrastructure Code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.8.0"
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION || 'ap-south-1' }}
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Terraform Plan (nothing is applied)
+        run: |
+          terraform plan -no-color -lock=false -out=tfplan | tee plan.txt
+          terraform show -json tfplan > plan.json
+          {
+            echo "## Terraform plan for this pull request"
+            echo '```'
+            grep -E "^(Plan:|No changes|  # )" plan.txt || true
+            echo '```'
+            DESTROYS=$(jq -r '[.resource_changes[]? | select(.type=="aws_instance" or .type=="aws_eip" or .type=="aws_vpc") | select(.change.actions | index("delete")) | .address] | join(", ")' plan.json)
+            if [ -n "$DESTROYS" ]; then
+              echo "**This plan destroys or replaces: $DESTROYS.** Merging it will be refused by the apply job unless it is run by hand with allow_replace."
+            else
+              echo "No node, Elastic IP or VPC is destroyed or replaced."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ============================================================================
   # Stage 2: Plan, Provision, Reconcile or Destroy AWS Infrastructure
@@ -167,6 +216,16 @@ jobs:
             fi
           else
             terraform plan -no-color -out=tfplan
+            # Safety net: never let an automatic apply destroy or replace the nodes, their Elastic IPs or the VPC. That deletes
+            # k3s and everything stored in it (CockroachDB / Nakama). It needs an explicit run with allow_replace = true.
+            terraform show -json tfplan > plan.json
+            DESTROYS=$(jq -r '[.resource_changes[]? | select(.type=="aws_instance" or .type=="aws_eip" or .type=="aws_vpc") | select(.change.actions | index("delete")) | .address] | join(", ")' plan.json)
+            if [ -n "$DESTROYS" ] && [ "${{ github.event.inputs.allow_replace }}" != "true" ]; then
+              echo "::error::Refusing to apply: the plan destroys or replaces $DESTROYS. Re-run manually with allow_replace = true if that is intended."
+              echo "### Apply refused" >> $GITHUB_STEP_SUMMARY
+              echo "The plan would destroy or replace: $DESTROYS" >> $GITHUB_STEP_SUMMARY
+              exit 1
+            fi
             terraform apply -auto-approve tfplan
           fi
 

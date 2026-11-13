@@ -99,6 +99,8 @@ cat <<EOF > /etc/rancher/k3s/config.yaml
 server: "https://${master_private_ip}:6443"
 token: "${k3s_token}"
 node-ip: "$${LOCAL_IPV4}"
+# Agones hands this address to the players as the game server address
+node-external-ip: "${public_ip}"
 node-label:
   - "role=game"
 kubelet-arg:

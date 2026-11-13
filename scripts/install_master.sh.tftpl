@@ -63,12 +63,9 @@ netfilter-persistent save || true
 
 # 3. Retrieve IP Addresses
 LOCAL_IPV4=$(hostname -I | awk '{print $1}')
-IMDS_TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" 2>/dev/null || true)
-if [ -n "$${IMDS_TOKEN}" ]; then
-    PUBLIC_IPV4=$(curl -s -H "X-aws-ec2-metadata-token: $${IMDS_TOKEN}" http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || true)
-else
-    PUBLIC_IPV4=$(curl -s http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || true)
-fi
+# The node's public address is its Elastic IP (eip.tf). Terraform passes it in: the instance metadata would still show the
+# temporary auto-assigned address on first boot, before the Elastic IP is associated.
+PUBLIC_IPV4="${public_ip}"
 
 echo "📌 Local IPv4: $${LOCAL_IPV4}"
 echo "📌 Public IPv4: $${PUBLIC_IPV4}"
@@ -90,6 +87,7 @@ curl -sfL https://get.k3s.io | sh -s - server \
     --token "$${K3S_TOKEN}" \
     --node-ip "$${LOCAL_IPV4}" \
     --advertise-address "$${LOCAL_IPV4}" \
+    --node-external-ip "$${PUBLIC_IPV4}" \
     --write-kubeconfig-mode "0644" \
     --flannel-backend "vxlan" \
     --kubelet-arg "fail-swap-on=false" \
