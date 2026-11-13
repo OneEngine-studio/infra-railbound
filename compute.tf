@@ -85,6 +85,14 @@ resource "aws_instance" "k3s_master" {
 
   user_data_replace_on_change = true
 
+  # Pods reach the instance metadata (and so the IAM role credentials for the S3 backups) through one more network hop than the
+  # node itself; with the default hop limit of 1 their requests are dropped.
+  iam_instance_profile = aws_iam_instance_profile.node.name
+
+  metadata_options {
+    http_put_response_hop_limit = 2
+  }
+
   # A running node must never be replaced by an ordinary apply: replacing it rebuilds k3s from scratch and loses everything
   # stored in the cluster (CockroachDB / Nakama data). A newer Ubuntu image or an edit of the bootstrap script would otherwise
   # trigger exactly that. To roll out a changed script or image on purpose, replace the node explicitly:
@@ -128,6 +136,14 @@ resource "aws_instance" "k3s_workers" {
   })
 
   user_data_replace_on_change = true
+
+  # Pods reach the instance metadata (and so the IAM role credentials for the S3 backups) through one more network hop than the
+  # node itself; with the default hop limit of 1 their requests are dropped.
+  iam_instance_profile = aws_iam_instance_profile.node.name
+
+  metadata_options {
+    http_put_response_hop_limit = 2
+  }
 
   # see the master: ordinary applies must not replace a running worker
   #   terraform apply -replace='aws_instance.k3s_workers[0]'

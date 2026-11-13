@@ -1,0 +1,65 @@
+name: "Scheduled stop/start (save AWS credits)"
+
+# Stops the cluster at night and starts it again in the evening, so you do not pay for the hours nobody plays.
+# OFF until you enable it: Settings -> Secrets and variables -> Actions -> Variables -> New repository variable
+#     SCHEDULE_ENABLED = true
+# Delete the variable (or set it to anything else) to switch it off again. Run the "stop" / "start" actions of the main workflow
+# by hand any time.
+#
+# Times are UTC (GitHub cron). The defaults are 01:00 stop and 18:00 start in Sri Lanka time (UTC+5:30):
+#   stop  "30 19 * * *"  =  19:30 UTC  =  01:00 the next day
+#   start "30 12 * * *"  =  12:30 UTC  =  18:00
+# To change them edit BOTH the `cron` lines below and the two matching comparisons in the "Decide" step.
+#
+# Money: the cluster costs about $0.27/h while it runs (credits end 2027-04-14). Running 17 of 24 hours saves about 30 %. A stopped
+# node still pays for its Elastic IP (about $0.12/day) and its disk. All matches end when the cluster stops (the Allocated game
+# servers die), so pick a time nobody plays. GitHub switches off scheduled workflows of a repository with no activity for 60 days.
+
+on:
+  schedule:
+    - cron: "30 19 * * *"
+    - cron: "30 12 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  power:
+    name: "Stop or start the cluster"
+    runs-on: ubuntu-latest
+    if: vars.SCHEDULE_ENABLED == 'true'
+    steps:
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION || 'ap-south-1' }}
+
+      - name: Decide and run
+        run: |
+          REGION="${{ secrets.AWS_REGION || 'ap-south-1' }}"
+          SCHEDULE="${{ github.event.schedule }}"
+          if [ "$SCHEDULE" = "30 19 * * *" ]; then
+            ids=$(aws ec2 describe-instances --region "$REGION" \
+              --filters "Name=tag:Project,Values=Railbound" "Name=instance-state-name,Values=running,pending" \
+              --query 'Reservations[].Instances[].InstanceId' --output text)
+            if [ -n "$ids" ]; then
+              aws ec2 stop-instances --region "$REGION" --instance-ids $ids
+              aws ec2 wait instance-stopped --region "$REGION" --instance-ids $ids
+              echo "Stopped instances: $ids" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "No running instances found." | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            ids=$(aws ec2 describe-instances --region "$REGION" \
+              --filters "Name=tag:Project,Values=Railbound" "Name=instance-state-name,Values=stopped" \
+              --query 'Reservations[].Instances[].InstanceId' --output text)
+            if [ -n "$ids" ]; then
+              aws ec2 start-instances --region "$REGION" --instance-ids $ids
+              aws ec2 wait instance-status-ok --region "$REGION" --instance-ids $ids
+              echo "Started instances: $ids" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "No stopped instances found." | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          fi

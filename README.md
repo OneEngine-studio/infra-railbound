@@ -125,3 +125,27 @@ kubectl -n platform get gameservers --no-headers | awk '$2=="Ready"{print $1}' |
 ```
 
 The game client's fallback address (`ServerConfig.GameServerAddress` in the Unity project) should be set to the master's Elastic IP.
+
+---
+
+## 💾 Database backups
+
+The Nakama database (CockroachDB) lives on one node's disk, so it is backed up to S3 by a CronJob in the GitOps repo.
+This repo provides the access, with no keys stored anywhere:
+
+* `iam.tf`: an IAM role and instance profile on every node that may **write and read, but not delete,** backups in one bucket.
+* `compute.tf`: the profile is attached to the nodes and the instance-metadata hop limit is 2, so pods can reach the role
+  credentials (an in-place change, nothing is replaced).
+* **The bucket** `railbound-backups-<account>-<region>` is created by the workflow (step *Ensure Backup Bucket Exists*), not by
+  Terraform, so `terraform destroy` never deletes your backups. It is encrypted, private, and backups expire after 30 days.
+
+Needs the AWS key of the pipeline to be allowed to create IAM roles, instance profiles and `iam:PassRole`. If the plan or apply fails
+with `AccessDenied` on `iam:`, add those permissions to that user. How to switch the backup on and how to restore:
+`docs/backup-and-restore.md` in the GitOps repo.
+
+## ⏱️ Optional stop/start schedule (save credits)
+
+`.github/workflows/schedule.yaml` stops the cluster at night and starts it in the evening. It does nothing until you create the
+repository variable `SCHEDULE_ENABLED = true` (Settings, Secrets and variables, Actions, Variables). The default is stop at 01:00 and
+start at 18:00 Sri Lanka time; the file explains how to change it. Running 17 of 24 hours saves about 30 % of the credits. Matches
+end when the cluster stops. Use the manual **stop** / **start** actions of the main workflow for one-off stops.
