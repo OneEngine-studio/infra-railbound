@@ -1,6 +1,9 @@
-# ==============================================================================
-# AWS VPC & Networking Configuration for K3s 3-Node Cluster
-# ==============================================================================
+locals {
+  project_name   = var.project_name
+  environment    = var.environment
+  subnet_count   = length(var.public_subnet_cidrs)
+  subnet_indices = range(local.subnet_count)
+}
 
 data "aws_availability_zones" "available" {
   state = "available"
@@ -12,7 +15,7 @@ resource "aws_vpc" "main" {
   enable_dns_support   = true
 
   tags = {
-    Name = "${var.project_name}-${var.environment}-vpc"
+    Name = "${local.project_name}-${local.environment}-vpc"
   }
 }
 
@@ -20,19 +23,19 @@ resource "aws_internet_gateway" "gw" {
   vpc_id = aws_vpc.main.id
 
   tags = {
-    Name = "${var.project_name}-${var.environment}-igw"
+    Name = "${local.project_name}-${local.environment}-igw"
   }
 }
 
 resource "aws_subnet" "public" {
-  count                   = length(var.public_subnet_cidrs)
-  vpc_id                  = aws_vpc.main.id
-  cidr_block              = var.public_subnet_cidrs[count.index]
-  availability_zone       = data.aws_availability_zones.available.names[count.index]
+  for_each             = { for idx in local.subnet_indices : idx => var.public_subnet_cidrs[idx] }
+  vpc_id               = aws_vpc.main.id
+  cidr_block           = each.value
+  availability_zone    = data.aws_availability_zones.available.names[each.key]
   map_public_ip_on_launch = true
 
   tags = {
-    Name                     = "${var.project_name}-${var.environment}-public-subnet-${count.index + 1}"
+    Name                     = "${local.project_name}-${local.environment}-public-subnet-${each.key + 1}"
     "kubernetes.io/role/elb" = "1"
   }
 }
@@ -46,12 +49,12 @@ resource "aws_route_table" "public" {
   }
 
   tags = {
-    Name = "${var.project_name}-${var.environment}-public-rt"
+    Name = "${local.project_name}-${local.environment}-public-rt"
   }
 }
 
 resource "aws_route_table_association" "public" {
-  count          = length(var.public_subnet_cidrs)
-  subnet_id      = aws_subnet.public[count.index].id
+  for_each   = aws_subnet.public
+  subnet_id  = each.value.id
   route_table_id = aws_route_table.public.id
 }
